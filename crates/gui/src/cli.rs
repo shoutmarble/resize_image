@@ -1,5 +1,7 @@
 //! Command-line flags for launching the desktop app.
 
+use std::path::PathBuf;
+
 /// How the process should present itself on startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -10,9 +12,11 @@ pub enum LaunchMode {
 }
 
 /// Parsed command line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
     Run(LaunchMode),
+    /// Headless automatic resize of the given paths.
+    ResizeFiles(Vec<PathBuf>),
     Help,
 }
 
@@ -25,11 +29,11 @@ where
     let mut mode = LaunchMode::Hidden;
     let mut saw_show = false;
     let mut saw_hidden = false;
+    let mut resize_files = None::<Vec<PathBuf>>;
 
-    for (index, arg) in args.into_iter().enumerate() {
-        if index == 0 {
-            continue;
-        }
+    let mut args = args.into_iter();
+    let _program = args.next();
+    while let Some(arg) = args.next() {
         match arg.as_ref() {
             "-h" | "--help" => return Ok(Cli::Help),
             "--show" => {
@@ -40,12 +44,26 @@ where
                 saw_hidden = true;
                 mode = LaunchMode::Hidden;
             }
+            "--resize-files" => {
+                let paths: Vec<PathBuf> =
+                    args.by_ref().map(|p| PathBuf::from(p.as_ref())).collect();
+                if paths.is_empty() {
+                    return Err("--resize-files needs at least one path".into());
+                }
+                resize_files = Some(paths);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
     if saw_show && saw_hidden {
         return Err("use either --show or --hidden, not both".into());
+    }
+    if let Some(paths) = resize_files {
+        if saw_show || saw_hidden {
+            return Err("--resize-files cannot be combined with --show or --hidden".into());
+        }
+        return Ok(Cli::ResizeFiles(paths));
     }
 
     Ok(Cli::Run(mode))
@@ -57,15 +75,19 @@ wasmffmpeg — media converter
 
 Usage:
   wasmffmpeg-gui [--hidden|--show]
+  wasmffmpeg-gui --resize-files <paths...>
 
 Options:
   --hidden    Start in the system tray with no window (default)
   --show      Open the main window on launch
+  --resize-files
+              Resize the given files with the saved GUI defaults and exit
   -h, --help  Show this help
 
-The app stays running in the system tray. Click the tray icon or choose
-Show to open the window. Close or minimize the window to hide it back to
-the tray. Choose Quit in the tray menu to exit.
+The app stays running in the system tray. Left-click the tray icon to
+resize files copied in the file manager. Right-click for Resize Copied
+Files, Open GUI / Settings, and Quit. Close or minimize the window to
+hide it back to the tray.
 "
 }
 
@@ -113,5 +135,28 @@ mod tests {
     fn show_and_hidden_together_are_rejected() {
         let err = parse(["wasmffmpeg-gui", "--show", "--hidden"]).unwrap_err();
         assert!(err.contains("--show") || err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn resize_files_collects_paths() {
+        assert_eq!(
+            parse([
+                "wasmffmpeg-gui",
+                "--resize-files",
+                "/tmp/a.png",
+                "/tmp/b.mp4"
+            ])
+            .unwrap(),
+            Cli::ResizeFiles(vec![
+                PathBuf::from("/tmp/a.png"),
+                PathBuf::from("/tmp/b.mp4")
+            ])
+        );
+    }
+
+    #[test]
+    fn resize_files_requires_a_path() {
+        let err = parse(["wasmffmpeg-gui", "--resize-files"]).unwrap_err();
+        assert!(err.contains("--resize-files"), "{err}");
     }
 }

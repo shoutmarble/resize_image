@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Show,
+    ResizeCopied,
     Quit,
 }
 
@@ -109,13 +110,13 @@ mod platform {
         fn tool_tip(&self) -> ToolTip {
             ToolTip {
                 title: "wasmffmpeg".into(),
-                description: "Media converter — click to open".into(),
+                description: "Click to resize copied files".into(),
                 ..Default::default()
             }
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            emit(TrayEvent::Show);
+            emit(TrayEvent::ResizeCopied);
         }
 
         fn secondary_activate(&mut self, _x: i32, _y: i32) {
@@ -123,14 +124,27 @@ mod platform {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
+            let summary = crate::settings::load().summary();
             vec![
                 StandardItem {
-                    label: "Show".into(),
-                    activate: Box::new(|_| emit(TrayEvent::Show)),
+                    label: "Resize Copied Files".into(),
+                    activate: Box::new(|_| emit(TrayEvent::ResizeCopied)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: summary,
+                    enabled: false,
                     ..Default::default()
                 }
                 .into(),
                 MenuItem::Separator,
+                StandardItem {
+                    label: "Open GUI / Settings".into(),
+                    activate: Box::new(|_| emit(TrayEvent::Show)),
+                    ..Default::default()
+                }
+                .into(),
                 StandardItem {
                     label: "Quit".into(),
                     icon_name: "application-exit".into(),
@@ -182,6 +196,7 @@ mod platform {
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     const SHOW_ID: &str = "wasmffmpeg-show";
+    const RESIZE_ID: &str = "wasmffmpeg-resize";
     const QUIT_ID: &str = "wasmffmpeg-quit";
 
     thread_local! {
@@ -198,10 +213,19 @@ mod platform {
             let icon = Icon::from_rgba(rgba, width, height)
                 .map_err(|e| format!("invalid tray icon: {e}"))?;
             let menu = Menu::new();
-            let show = MenuItem::with_id(SHOW_ID, "Show", true, None);
+            let resize = MenuItem::with_id(RESIZE_ID, "Resize Copied Files", true, None);
+            let summary = MenuItem::with_id(
+                "wasmffmpeg-defaults",
+                crate::settings::load().summary(),
+                false,
+                None,
+            );
+            let show = MenuItem::with_id(SHOW_ID, "Open GUI / Settings", true, None);
             let quit = MenuItem::with_id(QUIT_ID, "Quit", true, None);
-            menu.append(&show)
+            menu.append(&resize)
+                .and_then(|_| menu.append(&summary))
                 .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
+                .and_then(|_| menu.append(&show))
                 .and_then(|_| menu.append(&quit))
                 .map_err(|e| format!("could not build tray menu: {e}"))?;
 
@@ -240,12 +264,14 @@ mod platform {
                                     ..
                                 }
                             ) {
-                                emit(TrayEvent::Show);
+                                emit(TrayEvent::ResizeCopied);
                             }
                         }
                         while let Ok(event) = MenuEvent::receiver().try_recv() {
                             if event.id.0 == SHOW_ID {
                                 emit(TrayEvent::Show);
+                            } else if event.id.0 == RESIZE_ID {
+                                emit(TrayEvent::ResizeCopied);
                             } else if event.id.0 == QUIT_ID {
                                 emit(TrayEvent::Quit);
                             }
@@ -295,8 +321,10 @@ mod tests {
             *slot = Some(tx);
         }
         emit(TrayEvent::Show);
+        emit(TrayEvent::ResizeCopied);
         emit(TrayEvent::Quit);
         assert_eq!(rx.recv().unwrap(), TrayEvent::Show);
+        assert_eq!(rx.recv().unwrap(), TrayEvent::ResizeCopied);
         assert_eq!(rx.recv().unwrap(), TrayEvent::Quit);
         if let Ok(mut slot) = event_slot().lock() {
             *slot = None;

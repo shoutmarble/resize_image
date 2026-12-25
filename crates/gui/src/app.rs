@@ -89,6 +89,8 @@ pub enum Msg {
     CancelJob(JobId),
     StopAll,
     ShowWindow,
+    ResizeCopied,
+    QuickResizeFinished,
     HideWindow,
     Quit,
     WindowOpened(window::Id),
@@ -101,6 +103,7 @@ pub enum Msg {
 
 static LAUNCH_MODE: OnceLock<LaunchMode> = OnceLock::new();
 static INSTANCE_GUARD: OnceLock<instance::InstanceGuard> = OnceLock::new();
+static QUICK_RESIZE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Application entry point called from `main`.
 pub fn run() -> iced::Result {
@@ -109,6 +112,13 @@ pub fn run() -> iced::Result {
     let launch_mode = match cli::parse(std::env::args()) {
         Ok(cli::Cli::Help) => {
             print!("{}", cli::help_text());
+            return Ok(());
+        }
+        Ok(cli::Cli::ResizeFiles(paths)) => {
+            let code = crate::quick::resize_paths_and_notify(&paths);
+            if code != 0 {
+                std::process::exit(code);
+            }
             return Ok(());
         }
         Ok(cli::Cli::Run(mode)) => mode,
@@ -169,7 +179,8 @@ fn prefer_x11_for_drag_and_drop() {
         // threads, so no concurrent env access can occur.
         unsafe {
             std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-            std::env::remove_var("WAYLAND_DISPLAY");
+            // Keep WAYLAND_DISPLAY so the hidden tray process can still read
+            // the clipboard through data-control when that protocol is enabled.
         }
         eprintln!(
             "wasmffmpeg: using the X11 backend so drag & drop works \
@@ -437,6 +448,28 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::ShowWindow => open_main_window(app),
+        Msg::ResizeCopied => {
+            if !crate::quick::try_begin_batch(&QUICK_RESIZE_RUNNING) {
+                crate::notify::show("wasmffmpeg", "A resize is already running.");
+                Task::none()
+            } else {
+                Task::perform(
+                    async {
+                        let (tx, rx) = futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            crate::quick::resize_clipboard_and_notify();
+                            let _ = tx.send(());
+                        });
+                        let _ = rx.await;
+                    },
+                    |_| Msg::QuickResizeFinished,
+                )
+            }
+        }
+        Msg::QuickResizeFinished => {
+            crate::quick::end_batch(&QUICK_RESIZE_RUNNING);
+            Task::none()
+        }
         Msg::HideWindow => hide_or_exit(app),
         Msg::CloseRequested(_) => {
             if app.window_ready {
@@ -617,6 +650,7 @@ fn shell_event_stream() -> impl iced::futures::Stream<Item = Msg> {
         while let Some(event) = async_rx.next().await {
             let msg = match event {
                 ShellEvent::Show => Msg::ShowWindow,
+                ShellEvent::ResizeCopied => Msg::ResizeCopied,
                 ShellEvent::Quit => Msg::Quit,
             };
             if output.send(msg).await.is_err() {

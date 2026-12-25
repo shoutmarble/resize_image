@@ -36,10 +36,26 @@ cargo run -p wasmffmpeg-gui -- --show
 By default the app stays running as a tray service:
 
 - Launching it keeps the process in the tray with no taskbar/dock window.
-- Click the tray icon, or choose **Show** in the tray menu, to open the window.
+- Copy images/videos in COSMIC Files (`Ctrl+C`), then left-click the tray icon to resize them with the saved GUI defaults. The full window stays hidden.
+- Right-click the tray icon for **Resize Copied Files**, the current default summary, **Open GUI / Settings**, and **Quit**.
 - Closing or minimizing the window hides it back to the tray; conversions keep running.
-- Choose **Quit** in the tray menu to exit.
 - Launching a second copy focuses the existing instance instead of starting another.
+- `wasmffmpeg-gui --resize-files photo.png clip.mp4` runs the same automatic resize and notification flow from a terminal.
+
+Tray quick-resize uses the same persisted defaults as the GUI
+(`~/.config/wasmffmpeg/settings.json`): size preset, upscale, image/video
+formats, and output folder.
+
+On COSMIC Wayland, a hidden process can read the clipboard only when
+data-control is enabled:
+
+```bash
+# ~/.config/environment.d/99-cosmic-data-control.conf
+COSMIC_DATA_CONTROL_ENABLED=1
+```
+
+Log out and back in after setting that. The app also tries the XWayland
+clipboard, which works when the GUI is running on the X11 backend.
 
 If the desktop has no system tray (no StatusNotifierItem watcher on Linux),
 the window opens normally and closing it exits.

@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellEvent {
     Show,
+    ResizeCopied,
     Quit,
 }
 
@@ -44,6 +45,7 @@ pub fn start_pumps(tray_events: Option<Receiver<TrayEvent>>, show_requests: Opti
                 if let Some(rx) = tray_events.as_ref() {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(TrayEvent::Show) => push(ShellEvent::Show),
+                        Ok(TrayEvent::ResizeCopied) => push(ShellEvent::ResizeCopied),
                         Ok(TrayEvent::Quit) => push(ShellEvent::Quit),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
