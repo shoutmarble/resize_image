@@ -14,7 +14,67 @@ use std::sync::{Mutex, OnceLock};
 pub enum TrayEvent {
     Show,
     ResizeCopied,
+    SettingsChanged,
     Quit,
+}
+
+/// Snapshot of the tray defaults menu, used to keep the menu in sync with settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuState {
+    pub preset_index: usize,
+    pub allow_upscale: bool,
+    pub image_index: usize,
+    pub video_index: usize,
+    pub output_label: String,
+    pub custom_output: bool,
+}
+
+impl MenuState {
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self {
+            preset_index: crate::settings::Preset::ALL
+                .iter()
+                .position(|preset| *preset == settings.preset)
+                .unwrap_or(0),
+            allow_upscale: settings.allow_upscale,
+            image_index: wasmffmpeg_core::ImageFormat::ALL
+                .iter()
+                .position(|format| *format == settings.image_format)
+                .unwrap_or(0),
+            video_index: wasmffmpeg_core::VideoFormat::ALL
+                .iter()
+                .position(|format| *format == settings.video_format)
+                .unwrap_or(0),
+            output_label: settings.output_label(),
+            custom_output: settings.out_dir.is_some(),
+        }
+    }
+}
+
+fn apply_settings(update: impl FnOnce(&mut crate::settings::Settings)) {
+    let mut settings = crate::settings::load();
+    update(&mut settings);
+    crate::settings::save(&settings);
+    emit(TrayEvent::SettingsChanged);
+    refresh();
+}
+
+fn pick_output_folder() {
+    std::thread::spawn(|| {
+        let picked = futures::executor::block_on(
+            rfd::AsyncFileDialog::new()
+                .set_title("Choose output folder")
+                .pick_folder(),
+        );
+        if let Some(handle) = picked {
+            apply_settings(|settings| settings.out_dir = Some(handle.path().to_path_buf()));
+        }
+    });
+}
+
+/// Asks the platform tray to rebuild its menu from the saved settings.
+pub fn refresh() {
+    refresh_platform();
 }
 
 static EVENT_TX: OnceLock<Mutex<Option<Sender<TrayEvent>>>> = OnceLock::new();
@@ -124,35 +184,7 @@ mod platform {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let summary = crate::settings::load().summary();
-            vec![
-                StandardItem {
-                    label: "Resize Copied Files".into(),
-                    activate: Box::new(|_| emit(TrayEvent::ResizeCopied)),
-                    ..Default::default()
-                }
-                .into(),
-                StandardItem {
-                    label: summary,
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-                MenuItem::Separator,
-                StandardItem {
-                    label: "Open GUI / Settings".into(),
-                    activate: Box::new(|_| emit(TrayEvent::Show)),
-                    ..Default::default()
-                }
-                .into(),
-                StandardItem {
-                    label: "Quit".into(),
-                    icon_name: "application-exit".into(),
-                    activate: Box::new(|_| emit(TrayEvent::Quit)),
-                    ..Default::default()
-                }
-                .into(),
-            ]
+            linux_menu()
         }
 
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
@@ -186,6 +218,152 @@ mod platform {
     pub fn is_running_platform() -> bool {
         HANDLE.lock().map(|slot| slot.is_some()).unwrap_or(false)
     }
+
+    pub fn refresh_platform() {
+        if let Ok(slot) = HANDLE.lock()
+            && let Some(handle) = slot.as_ref()
+        {
+            let _ = handle.update(|_| {});
+        }
+    }
+
+    fn linux_menu() -> Vec<MenuItem<LinuxTray>> {
+        use crate::settings::Preset;
+        use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, SubMenu};
+        use wasmffmpeg_core::{ImageFormat, VideoFormat};
+
+        let settings = crate::settings::load();
+        let state = crate::tray::MenuState::from_settings(&settings);
+        vec![
+            StandardItem {
+                label: "Resize Copied Files".into(),
+                activate: Box::new(|_| emit(TrayEvent::ResizeCopied)),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            SubMenu {
+                label: "Size".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: state.preset_index,
+                        select: Box::new(|_, index| {
+                            if let Some(preset) = Preset::ALL.get(index).copied() {
+                                apply_settings(|settings| settings.preset = preset);
+                            }
+                        }),
+                        options: Preset::ALL
+                            .iter()
+                            .map(|preset| RadioItem {
+                                label: preset.to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Allow upscale".into(),
+                checked: state.allow_upscale,
+                activate: Box::new(|_| {
+                    apply_settings(|settings| settings.allow_upscale = !settings.allow_upscale);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: "Images →".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: state.image_index,
+                        select: Box::new(|_, index| {
+                            if let Some(format) = ImageFormat::ALL.get(index).copied() {
+                                apply_settings(|settings| settings.image_format = format);
+                            }
+                        }),
+                        options: ImageFormat::ALL
+                            .iter()
+                            .map(|format| RadioItem {
+                                label: format.to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: "Videos →".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: state.video_index,
+                        select: Box::new(|_, index| {
+                            if let Some(format) = VideoFormat::ALL.get(index).copied() {
+                                apply_settings(|settings| settings.video_format = format);
+                            }
+                        }),
+                        options: VideoFormat::ALL
+                            .iter()
+                            .map(|format| RadioItem {
+                                label: format.to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: format!("Output folder: {}", state.output_label),
+                submenu: vec![
+                    StandardItem {
+                        label: format!("Current: {}", state.output_label),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Choose folder…".into(),
+                        activate: Box::new(|_| pick_output_folder()),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Same folder as source".into(),
+                        enabled: state.custom_output,
+                        activate: Box::new(|_| {
+                            apply_settings(|settings| settings.out_dir = None);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Open GUI / Settings".into(),
+                activate: Box::new(|_| emit(TrayEvent::Show)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit".into(),
+                icon_name: "application-exit".into(),
+                activate: Box::new(|_| emit(TrayEvent::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -212,22 +390,8 @@ mod platform {
             let (rgba, width, height) = tray_rgba()?;
             let icon = Icon::from_rgba(rgba, width, height)
                 .map_err(|e| format!("invalid tray icon: {e}"))?;
-            let menu = Menu::new();
-            let resize = MenuItem::with_id(RESIZE_ID, "Resize Copied Files", true, None);
-            let summary = MenuItem::with_id(
-                "wasmffmpeg-defaults",
-                crate::settings::load().summary(),
-                false,
-                None,
-            );
-            let show = MenuItem::with_id(SHOW_ID, "Open GUI / Settings", true, None);
-            let quit = MenuItem::with_id(QUIT_ID, "Quit", true, None);
-            menu.append(&resize)
-                .and_then(|_| menu.append(&summary))
-                .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
-                .and_then(|_| menu.append(&show))
-                .and_then(|_| menu.append(&quit))
-                .map_err(|e| format!("could not build tray menu: {e}"))?;
+            let menu =
+                build_desktop_menu().map_err(|e| format!("could not build tray menu: {e}"))?;
 
             let tray = TrayIconBuilder::new()
                 .with_tooltip("wasmffmpeg")
@@ -274,6 +438,8 @@ mod platform {
                                 emit(TrayEvent::ResizeCopied);
                             } else if event.id.0 == QUIT_ID {
                                 emit(TrayEvent::Quit);
+                            } else {
+                                handle_desktop_menu(&event.id.0);
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -292,6 +458,125 @@ mod platform {
     pub fn is_running_platform() -> bool {
         TRAY.with(|slot| slot.borrow().is_some())
     }
+
+    pub fn refresh_platform() {
+        TRAY.with(|slot| {
+            if let Some(tray) = slot.borrow().as_ref()
+                && let Ok(menu) = build_desktop_menu()
+            {
+                tray.set_menu(Some(Box::new(menu)));
+            }
+        });
+    }
+
+    fn build_desktop_menu() -> Result<Menu, tray_icon::menu::Error> {
+        use tray_icon::menu::{CheckMenuItem, Submenu};
+
+        let settings = crate::settings::load();
+        let state = crate::tray::MenuState::from_settings(&settings);
+        let menu = Menu::new();
+        menu.append(&MenuItem::with_id(
+            RESIZE_ID,
+            "Resize Copied Files",
+            true,
+            None,
+        ))?;
+
+        let size = Submenu::new("Size", true);
+        for (index, preset) in crate::settings::Preset::ALL.iter().enumerate() {
+            size.append(&CheckMenuItem::with_id(
+                format!("size-{index}"),
+                preset.to_string(),
+                true,
+                index == state.preset_index,
+                None,
+            ))?;
+        }
+        menu.append(&size)?;
+        menu.append(&CheckMenuItem::with_id(
+            "upscale",
+            "Allow upscale",
+            true,
+            state.allow_upscale,
+            None,
+        ))?;
+
+        let images = Submenu::new("Images →", true);
+        for (index, format) in wasmffmpeg_core::ImageFormat::ALL.iter().enumerate() {
+            images.append(&CheckMenuItem::with_id(
+                format!("image-{index}"),
+                format.to_string(),
+                true,
+                index == state.image_index,
+                None,
+            ))?;
+        }
+        menu.append(&images)?;
+
+        let videos = Submenu::new("Videos →", true);
+        for (index, format) in wasmffmpeg_core::VideoFormat::ALL.iter().enumerate() {
+            videos.append(&CheckMenuItem::with_id(
+                format!("video-{index}"),
+                format.to_string(),
+                true,
+                index == state.video_index,
+                None,
+            ))?;
+        }
+        menu.append(&videos)?;
+
+        let output = Submenu::new(format!("Output folder: {}", state.output_label), true);
+        output.append(&MenuItem::with_id(
+            "output-current",
+            format!("Current: {}", state.output_label),
+            false,
+            None,
+        ))?;
+        output.append(&MenuItem::with_id(
+            "output-choose",
+            "Choose folder…",
+            true,
+            None,
+        ))?;
+        output.append(&MenuItem::with_id(
+            "output-reset",
+            "Same folder as source",
+            state.custom_output,
+            None,
+        ))?;
+        menu.append(&output)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&MenuItem::with_id(
+            SHOW_ID,
+            "Open GUI / Settings",
+            true,
+            None,
+        ))?;
+        menu.append(&MenuItem::with_id(QUIT_ID, "Quit", true, None))?;
+        Ok(menu)
+    }
+
+    fn handle_desktop_menu(id: &str) {
+        if let Some(index) = id.strip_prefix("size-").and_then(|s| s.parse().ok())
+            && let Some(preset) = crate::settings::Preset::ALL.get(index).copied()
+        {
+            apply_settings(|settings| settings.preset = preset);
+        } else if id == "upscale" {
+            apply_settings(|settings| settings.allow_upscale = !settings.allow_upscale);
+        } else if let Some(index) = id.strip_prefix("image-").and_then(|s| s.parse().ok())
+            && let Some(format) = wasmffmpeg_core::ImageFormat::ALL.get(index).copied()
+        {
+            apply_settings(|settings| settings.image_format = format);
+        } else if let Some(index) = id.strip_prefix("video-").and_then(|s| s.parse().ok())
+            && let Some(format) = wasmffmpeg_core::VideoFormat::ALL.get(index).copied()
+        {
+            apply_settings(|settings| settings.video_format = format);
+        } else if id == "output-choose" {
+            pick_output_folder();
+        } else if id == "output-reset" {
+            apply_settings(|settings| settings.out_dir = None);
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -305,9 +590,11 @@ mod platform {
     pub fn is_running_platform() -> bool {
         false
     }
+
+    pub fn refresh_platform() {}
 }
 
-use platform::{is_running_platform, start_platform, stop_platform};
+use platform::{is_running_platform, refresh_platform, start_platform, stop_platform};
 
 #[cfg(test)]
 mod tests {
@@ -323,11 +610,35 @@ mod tests {
         emit(TrayEvent::Show);
         emit(TrayEvent::ResizeCopied);
         emit(TrayEvent::Quit);
+        emit(TrayEvent::SettingsChanged);
         assert_eq!(rx.recv().unwrap(), TrayEvent::Show);
         assert_eq!(rx.recv().unwrap(), TrayEvent::ResizeCopied);
         assert_eq!(rx.recv().unwrap(), TrayEvent::Quit);
+        assert_eq!(rx.recv().unwrap(), TrayEvent::SettingsChanged);
         if let Ok(mut slot) = event_slot().lock() {
             *slot = None;
         }
+    }
+
+    #[test]
+    fn menu_state_tracks_saved_defaults() {
+        let settings = crate::settings::Settings {
+            out_dir: Some(std::path::PathBuf::from("/chosen/exports")),
+            image_format: wasmffmpeg_core::ImageFormat::WebP,
+            video_format: wasmffmpeg_core::VideoFormat::WebMAv1,
+            preset: crate::settings::Preset::Uhd,
+            allow_upscale: true,
+        };
+        let state = MenuState::from_settings(&settings);
+        assert_eq!(state.preset_index, 2);
+        assert!(state.allow_upscale);
+        assert_eq!(state.image_index, 2);
+        assert_eq!(state.video_index, 3);
+        assert_eq!(state.output_label, "exports");
+        assert!(state.custom_output);
+
+        let reset = MenuState::from_settings(&crate::settings::Settings::default());
+        assert_eq!(reset.output_label, "Same folder as source");
+        assert!(!reset.custom_output);
     }
 }

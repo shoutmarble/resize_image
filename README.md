@@ -37,14 +37,15 @@ By default the app stays running as a tray service:
 
 - Launching it keeps the process in the tray with no taskbar/dock window.
 - Copy images/videos in COSMIC Files (`Ctrl+C`), then left-click the tray icon to resize them with the saved GUI defaults. The full window stays hidden.
-- Right-click the tray icon for **Resize Copied Files**, the current default summary, **Open GUI / Settings**, and **Quit**.
+- Right-click the tray icon for **Resize Copied Files**, **Size**, **Allow upscale**, **Images →**, **Videos →**, **Output folder**, **Open GUI / Settings**, and **Quit**. Tray changes write `~/.config/wasmffmpeg/settings.json` immediately and update the open GUI.
 - Closing or minimizing the window hides it back to the tray; conversions keep running.
 - Launching a second copy focuses the existing instance instead of starting another.
 - `wasmffmpeg-gui --resize-files photo.png clip.mp4` runs the same automatic resize and notification flow from a terminal.
 
 Tray quick-resize uses the same persisted defaults as the GUI
 (`~/.config/wasmffmpeg/settings.json`): size preset, upscale, image/video
-formats, and output folder.
+formats, and output folder. In the GUI, **Output folder…** chooses a
+destination and **Same folder** saves next to each source file.
 
 On COSMIC Wayland, a hidden process can read the clipboard only when
 data-control is enabled:

@@ -73,6 +73,8 @@ pub enum Msg {
     FilesAdded(Vec<PathBuf>),
     PickOutputDir,
     OutputDirPicked(Option<PathBuf>),
+    ClearOutputDir,
+    ReloadSettings,
     FileDropped(PathBuf),
     DragHover(bool),
     Probed(JobId, Result<ProbeInfo, String>),
@@ -360,8 +362,19 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             Msg::OutputDirPicked,
         ),
         Msg::OutputDirPicked(dir) => {
-            app.out_dir = dir;
+            if let Some(dir) = dir {
+                app.out_dir = Some(dir);
+                app.persist();
+            }
+            Task::none()
+        }
+        Msg::ClearOutputDir => {
+            app.out_dir = None;
             app.persist();
+            Task::none()
+        }
+        Msg::ReloadSettings => {
+            app.apply_settings(settings::load());
             Task::none()
         }
         Msg::SetRowFormat(id, format) => {
@@ -547,6 +560,15 @@ impl App {
             preset: self.preset,
             allow_upscale: self.allow_upscale,
         });
+        tray::refresh();
+    }
+
+    fn apply_settings(&mut self, settings: Settings) {
+        self.out_dir = settings.out_dir;
+        self.image_format = settings.image_format;
+        self.video_format = settings.video_format;
+        self.preset = settings.preset;
+        self.allow_upscale = settings.allow_upscale;
     }
 }
 
@@ -651,6 +673,7 @@ fn shell_event_stream() -> impl iced::futures::Stream<Item = Msg> {
             let msg = match event {
                 ShellEvent::Show => Msg::ShowWindow,
                 ShellEvent::ResizeCopied => Msg::ResizeCopied,
+                ShellEvent::SettingsChanged => Msg::ReloadSettings,
                 ShellEvent::Quit => Msg::Quit,
             };
             if output.send(msg).await.is_err() {
@@ -679,7 +702,6 @@ fn view(app: &App, _window: window::Id) -> Element<'_, Msg> {
         text("wasmffmpeg").size(24),
         space().width(Length::Fill),
         button("Add files").on_press(Msg::AddFiles),
-        button("Output folder…").on_press(Msg::PickOutputDir),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -705,12 +727,18 @@ fn view(app: &App, _window: window::Id) -> Element<'_, Msg> {
         space().width(Length::Fill),
         text(format!(
             "Output: {}",
-            app.out_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "same folder as each input".into())
+            settings::Settings {
+                out_dir: app.out_dir.clone(),
+                image_format: app.image_format,
+                video_format: app.video_format,
+                preset: app.preset,
+                allow_upscale: app.allow_upscale,
+            }
+            .output_label()
         ))
         .size(13),
+        button("Output folder…").on_press(Msg::PickOutputDir),
+        button("Same folder").on_press(Msg::ClearOutputDir),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -917,6 +945,34 @@ mod tests {
     #[test]
     fn out_dir_defaults_to_input_folder() {
         let app = app();
+        assert_eq!(
+            app.out_dir_for(&row("/media/clip.mp4")),
+            Some(PathBuf::from("/media"))
+        );
+    }
+
+    #[test]
+    fn reload_settings_syncs_gui_defaults() {
+        let mut app = app();
+        app.apply_settings(Settings {
+            out_dir: Some(PathBuf::from("/tray/out")),
+            image_format: ImageFormat::Png,
+            video_format: VideoFormat::WebMVp9,
+            preset: Preset::Hd,
+            allow_upscale: true,
+        });
+        assert_eq!(app.out_dir, Some(PathBuf::from("/tray/out")));
+        assert_eq!(app.image_format, ImageFormat::Png);
+        assert_eq!(app.video_format, VideoFormat::WebMVp9);
+        assert_eq!(app.preset, Preset::Hd);
+        assert!(app.allow_upscale);
+    }
+
+    #[test]
+    fn clear_output_dir_resets_to_source_folder() {
+        let mut app = app();
+        app.out_dir = Some(PathBuf::from("/chosen"));
+        app.out_dir = None;
         assert_eq!(
             app.out_dir_for(&row("/media/clip.mp4")),
             Some(PathBuf::from("/media"))

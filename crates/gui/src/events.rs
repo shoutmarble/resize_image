@@ -15,6 +15,7 @@ use std::time::Duration;
 pub enum ShellEvent {
     Show,
     ResizeCopied,
+    SettingsChanged,
     Quit,
 }
 
@@ -46,6 +47,7 @@ pub fn start_pumps(tray_events: Option<Receiver<TrayEvent>>, show_requests: Opti
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(TrayEvent::Show) => push(ShellEvent::Show),
                         Ok(TrayEvent::ResizeCopied) => push(ShellEvent::ResizeCopied),
+                        Ok(TrayEvent::SettingsChanged) => push(ShellEvent::SettingsChanged),
                         Ok(TrayEvent::Quit) => push(ShellEvent::Quit),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
