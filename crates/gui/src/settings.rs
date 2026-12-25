@@ -130,6 +130,35 @@ fn preset_from_tag(tag: &str) -> Option<Preset> {
 }
 
 impl Settings {
+    /// Label for the current output destination.
+    pub fn output_label(&self) -> String {
+        match &self.out_dir {
+            Some(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            None => "Same folder as source".into(),
+        }
+    }
+
+    /// Short description of the defaults used by tray quick-resize.
+    pub fn summary(&self) -> String {
+        let destination = self
+            .out_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "same folder as each input".into());
+        format!(
+            "{} · images → {} · videos → {} · upscale {} · {}",
+            self.preset,
+            self.image_format,
+            self.video_format,
+            if self.allow_upscale { "on" } else { "off" },
+            destination
+        )
+    }
+
     fn to_file(&self) -> SettingsFile {
         SettingsFile {
             out_dir: self.out_dir.clone(),
@@ -205,6 +234,40 @@ mod tests {
         assert_eq!(Preset::Fhd.spec(false), ResizeSpec::new(1920, 1080, false));
         assert_eq!(Preset::Hd.spec(true), ResizeSpec::new(1280, 720, true));
         assert_eq!(Preset::Uhd.spec(false), ResizeSpec::new(3840, 2160, false));
+    }
+
+    #[test]
+    fn output_folder_round_trip_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings {
+            out_dir: Some(PathBuf::from("/chosen/out")),
+            ..Settings::default()
+        };
+        save_to(&path, &settings).unwrap();
+        assert_eq!(load_from(&path).out_dir, Some(PathBuf::from("/chosen/out")));
+        assert_eq!(load_from(&path).output_label(), "out");
+
+        settings.out_dir = None;
+        save_to(&path, &settings).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.out_dir, None);
+        assert_eq!(loaded.output_label(), "Same folder as source");
+    }
+
+    #[test]
+    fn summary_includes_persisted_defaults() {
+        let settings = Settings {
+            out_dir: Some(PathBuf::from("/out")),
+            image_format: ImageFormat::WebP,
+            video_format: VideoFormat::WebMAv1,
+            preset: Preset::Hd,
+            allow_upscale: true,
+        };
+        let summary = settings.summary();
+        assert!(summary.contains("1280×720"), "{summary}");
+        assert!(summary.contains("/out"), "{summary}");
+        assert!(summary.contains("upscale on"), "{summary}");
     }
 
     #[test]

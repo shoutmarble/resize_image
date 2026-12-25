@@ -28,7 +28,40 @@ formats, size preset and the upscale flag persist between restarts.
 
 ```bash
 cargo run -p wasmffmpeg-gui
+# starts hidden in the system tray (default)
+cargo run -p wasmffmpeg-gui -- --show
+# opens the main window immediately
 ```
+
+By default the app stays running as a tray service:
+
+- Launching it keeps the process in the tray with no taskbar/dock window.
+- Copy images/videos in COSMIC Files (`Ctrl+C`), then left-click the tray icon to resize them with the saved GUI defaults. The full window stays hidden.
+- Right-click the tray icon for **Resize Copied Files**, **Size**, **Allow upscale**, **Images →**, **Videos →**, **Output folder**, **Open GUI / Settings**, and **Quit**. Tray changes write `~/.config/wasmffmpeg/settings.json` immediately and update the open GUI.
+- Closing or minimizing the window hides it back to the tray; conversions keep running.
+- Launching a second copy focuses the existing instance instead of starting another.
+- `wasmffmpeg-gui --resize-files photo.png clip.mp4` runs the same automatic resize and notification flow from a terminal.
+
+Tray quick-resize uses the same persisted defaults as the GUI
+(`~/.config/wasmffmpeg/settings.json`): size preset, upscale, image/video
+formats, and output folder. In the GUI, **Output folder…** chooses a
+destination and **Same folder** saves next to each source file.
+
+On COSMIC Wayland, a hidden process can read the clipboard only when
+data-control is enabled:
+
+```bash
+# ~/.config/environment.d/99-cosmic-data-control.conf
+COSMIC_DATA_CONTROL_ENABLED=1
+```
+
+Log out and back in after setting that. The app also tries the XWayland
+clipboard, which works when the GUI is running on the X11 backend.
+
+If the desktop has no system tray (no StatusNotifierItem watcher on Linux),
+the window opens normally and closing it exits.
+
+`--hidden` is the default. `--help` lists the flags.
 
 > **Linux / Wayland note:** winit (iced's windowing library) does not
 > implement file drag & drop on Wayland yet
@@ -38,6 +71,47 @@ cargo run -p wasmffmpeg-gui
 > backend automatically so dropping files works. Set
 > `WASMFFMPEG_NATIVE_WAYLAND=1` to run on native Wayland instead (the
 > "Add files" dialog works everywhere).
+>
+> The tray icon uses the freedesktop StatusNotifierItem protocol over
+> D-Bus (`ksni`), which is what Pop!_OS COSMIC and other Wayland panels
+> implement. No GTK/AppIndicator or X11 embed tray is required.
+
+### Autostart (optional)
+
+Desktop autostart (starts hidden in the tray):
+
+```ini
+# ~/.config/autostart/wasmffmpeg.desktop
+[Desktop Entry]
+Type=Application
+Name=wasmffmpeg
+Comment=Media converter
+Exec=wasmffmpeg-gui --hidden
+Icon=wasmffmpeg
+Terminal=false
+Categories=AudioVideo;
+```
+
+systemd user service (optional):
+
+```ini
+# ~/.config/systemd/user/wasmffmpeg.service
+[Unit]
+Description=wasmffmpeg media converter
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/wasmffmpeg-gui --hidden
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```bash
+systemctl --user enable --now wasmffmpeg.service
+```
 
 ## Build a release binary
 

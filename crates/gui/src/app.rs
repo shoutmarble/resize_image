@@ -1,16 +1,21 @@
 //! The iced application: state, messages, update, view, subscription.
 
 use crate::backend::{self, ProbeInfo};
+use crate::cli::{self, LaunchMode};
+use crate::events::{self, ShellEvent};
+use crate::instance::{self, Acquire};
 use crate::settings::{self, Preset, Settings};
+use crate::shell::{self, CloseAction};
+use crate::tray;
 use iced::widget::{
     Column, button, checkbox, column, container, image, pick_list, progress_bar, row, scrollable,
     space, text, tooltip,
 };
-use iced::{Alignment, Element, Length, Subscription, Task, Theme, event, window};
+use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, event, window};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use wasmffmpeg_core::{ImageFormat, MediaKind, OutputFormat, VideoFormat};
 
 pub type JobId = u64;
@@ -54,6 +59,12 @@ pub struct App {
     cancel_flags: HashMap<JobId, Arc<AtomicBool>>,
     running: Option<JobId>,
     drag_hover: bool,
+    window_id: Option<window::Id>,
+    tray_active: bool,
+    hide_when_tray_ready: bool,
+    /// Ignore close/minimize until the window has actually been focused.
+    /// X11/winit can emit a spurious CloseRequested while a window is opening.
+    window_ready: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +73,8 @@ pub enum Msg {
     FilesAdded(Vec<PathBuf>),
     PickOutputDir,
     OutputDirPicked(Option<PathBuf>),
+    ClearOutputDir,
+    ReloadSettings,
     FileDropped(PathBuf),
     DragHover(bool),
     Probed(JobId, Result<ProbeInfo, String>),
@@ -77,22 +90,76 @@ pub enum Msg {
     JobFinished(JobId, Result<PathBuf, backend::BackendError>),
     CancelJob(JobId),
     StopAll,
+    ShowWindow,
+    ResizeCopied,
+    QuickResizeFinished,
+    HideWindow,
+    Quit,
+    WindowOpened(window::Id),
+    WindowClosed(window::Id),
+    CloseRequested(window::Id),
+    CheckMinimized,
+    Minimized(Option<bool>),
+    WindowFocused,
 }
+
+static LAUNCH_MODE: OnceLock<LaunchMode> = OnceLock::new();
+static INSTANCE_GUARD: OnceLock<instance::InstanceGuard> = OnceLock::new();
+static QUICK_RESIZE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Application entry point called from `main`.
 pub fn run() -> iced::Result {
     prefer_x11_for_drag_and_drop();
-    iced::application(boot, update, view)
+
+    let launch_mode = match cli::parse(std::env::args()) {
+        Ok(cli::Cli::Help) => {
+            print!("{}", cli::help_text());
+            return Ok(());
+        }
+        Ok(cli::Cli::ResizeFiles(paths)) => {
+            let code = crate::quick::resize_paths_and_notify(&paths);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Ok(cli::Cli::Run(mode)) => mode,
+        Err(e) => {
+            eprintln!("wasmffmpeg: {e}");
+            eprintln!("Try --help for usage.");
+            std::process::exit(2);
+        }
+    };
+    let _ = LAUNCH_MODE.set(launch_mode);
+
+    let show_requests = match instance::acquire_in(&instance::runtime_dir()) {
+        Ok(Acquire::Secondary) => return Ok(()),
+        Ok(Acquire::Primary {
+            guard,
+            show_requests,
+        }) => {
+            let _ = INSTANCE_GUARD.set(guard);
+            Some(show_requests)
+        }
+        Err(e) => {
+            eprintln!("wasmffmpeg: single-instance lock failed: {e}");
+            None
+        }
+    };
+
+    let tray_events = match tray::start() {
+        Ok(rx) => Some(rx),
+        Err(e) => {
+            eprintln!("wasmffmpeg: system tray unavailable ({e}); opening the window instead");
+            None
+        }
+    };
+    events::start_pumps(tray_events, show_requests);
+
+    iced::daemon(boot, update, view)
         .subscription(subscription)
         .theme(Theme::Dark)
         .title("wasmffmpeg — media converter")
-        .window(window::Settings {
-            // A missing/corrupt icon must never stop the app from starting.
-            icon: window::icon::from_file_data(WINDOW_ICON_PNG, None).ok(),
-            ..Default::default()
-        })
-        .window_size([1100.0, 720.0])
-        .centered()
         .run()
 }
 
@@ -114,7 +181,8 @@ fn prefer_x11_for_drag_and_drop() {
         // threads, so no concurrent env access can occur.
         unsafe {
             std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-            std::env::remove_var("WAYLAND_DISPLAY");
+            // Keep WAYLAND_DISPLAY so the hidden tray process can still read
+            // the clipboard through data-control when that protocol is enabled.
         }
         eprintln!(
             "wasmffmpeg: using the X11 backend so drag & drop works \
@@ -129,22 +197,66 @@ fn prefer_x11_for_drag_and_drop() {}
 pub fn boot() -> (App, Task<Msg>) {
     let ffmpeg_error = backend::check_ffmpeg_available().err();
     let settings = settings::load();
-    (
-        App {
-            rows: Vec::new(),
-            next_id: 0,
-            out_dir: settings.out_dir,
-            image_format: settings.image_format,
-            video_format: settings.video_format,
-            preset: settings.preset,
-            allow_upscale: settings.allow_upscale,
-            ffmpeg_error,
-            cancel_flags: HashMap::new(),
-            running: None,
-            drag_hover: false,
-        },
-        Task::none(),
-    )
+    let tray_active = tray::is_running();
+    let launch_mode = LAUNCH_MODE.get().copied().unwrap_or(LaunchMode::Hidden);
+    let mut app = App {
+        rows: Vec::new(),
+        next_id: 0,
+        out_dir: settings.out_dir,
+        image_format: settings.image_format,
+        video_format: settings.video_format,
+        preset: settings.preset,
+        allow_upscale: settings.allow_upscale,
+        ffmpeg_error,
+        cancel_flags: HashMap::new(),
+        running: None,
+        drag_hover: false,
+        window_id: None,
+        tray_active,
+        hide_when_tray_ready: !tray_active && launch_mode == LaunchMode::Hidden,
+        window_ready: false,
+    };
+    let task = if shell::should_open_window_on_start(tray_active, launch_mode) {
+        open_main_window(&mut app)
+    } else {
+        Task::none()
+    };
+    (app, task)
+}
+
+fn window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(1100.0, 720.0),
+        position: window::Position::Centered,
+        // A missing/corrupt icon must never stop the app from starting.
+        icon: window::icon::from_file_data(WINDOW_ICON_PNG, None).ok(),
+        // Keep the window alive until we decide to hide it. Some X11/XWayland
+        // stacks emit CloseRequested while a window is being mapped.
+        exit_on_close_request: false,
+        ..Default::default()
+    }
+}
+
+fn open_main_window(app: &mut App) -> Task<Msg> {
+    if let Some(id) = app.window_id {
+        return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+    }
+    let (id, open) = window::open(window_settings());
+    app.window_id = Some(id);
+    open.map(Msg::WindowOpened)
+}
+
+fn hide_or_exit(app: &mut App) -> Task<Msg> {
+    match shell::close_action(app.tray_active) {
+        CloseAction::Hide => {
+            if let Some(id) = app.window_id.take() {
+                window::close(id)
+            } else {
+                Task::none()
+            }
+        }
+        CloseAction::Exit => iced::exit(),
+    }
 }
 
 fn supported_extensions() -> Vec<&'static str> {
@@ -250,8 +362,19 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             Msg::OutputDirPicked,
         ),
         Msg::OutputDirPicked(dir) => {
-            app.out_dir = dir;
+            if let Some(dir) = dir {
+                app.out_dir = Some(dir);
+                app.persist();
+            }
+            Task::none()
+        }
+        Msg::ClearOutputDir => {
+            app.out_dir = None;
             app.persist();
+            Task::none()
+        }
+        Msg::ReloadSettings => {
+            app.apply_settings(settings::load());
             Task::none()
         }
         Msg::SetRowFormat(id, format) => {
@@ -337,6 +460,78 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             }
             Task::none()
         }
+        Msg::ShowWindow => open_main_window(app),
+        Msg::ResizeCopied => {
+            if !crate::quick::try_begin_batch(&QUICK_RESIZE_RUNNING) {
+                crate::notify::show("wasmffmpeg", "A resize is already running.");
+                Task::none()
+            } else {
+                Task::perform(
+                    async {
+                        let (tx, rx) = futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            crate::quick::resize_clipboard_and_notify();
+                            let _ = tx.send(());
+                        });
+                        let _ = rx.await;
+                    },
+                    |_| Msg::QuickResizeFinished,
+                )
+            }
+        }
+        Msg::QuickResizeFinished => {
+            crate::quick::end_batch(&QUICK_RESIZE_RUNNING);
+            Task::none()
+        }
+        Msg::HideWindow => hide_or_exit(app),
+        Msg::CloseRequested(_) => {
+            if app.window_ready {
+                hide_or_exit(app)
+            } else {
+                Task::none()
+            }
+        }
+        Msg::WindowFocused => {
+            app.window_ready = true;
+            Task::none()
+        }
+        Msg::Quit => {
+            tray::stop();
+            iced::exit()
+        }
+        Msg::WindowOpened(id) => {
+            app.window_id = Some(id);
+            app.window_ready = false;
+            if !app.tray_active && tray::ensure_started().is_ok() && tray::is_running() {
+                app.tray_active = true;
+            }
+            if app.hide_when_tray_ready && app.tray_active {
+                app.hide_when_tray_ready = false;
+                hide_or_exit(app)
+            } else {
+                window::gain_focus(id)
+            }
+        }
+        Msg::WindowClosed(id) => {
+            if app.window_id == Some(id) {
+                app.window_id = None;
+                app.window_ready = false;
+            }
+            if app.tray_active {
+                Task::none()
+            } else {
+                iced::exit()
+            }
+        }
+        Msg::CheckMinimized => {
+            if let Some(id) = app.window_id {
+                window::is_minimized(id).map(Msg::Minimized)
+            } else {
+                Task::none()
+            }
+        }
+        Msg::Minimized(Some(true)) if app.window_ready => hide_or_exit(app),
+        Msg::Minimized(_) => Task::none(),
     }
 }
 
@@ -365,6 +560,15 @@ impl App {
             preset: self.preset,
             allow_upscale: self.allow_upscale,
         });
+        tray::refresh();
+    }
+
+    fn apply_settings(&mut self, settings: Settings) {
+        self.out_dir = settings.out_dir;
+        self.image_format = settings.image_format;
+        self.video_format = settings.video_format;
+        self.preset = settings.preset;
+        self.allow_upscale = settings.allow_upscale;
     }
 }
 
@@ -433,15 +637,53 @@ fn start_next(app: &mut App) -> Task<Msg> {
 }
 
 fn subscription(_app: &App) -> Subscription<Msg> {
-    event::listen().filter_map(|event| match event {
-        iced::Event::Window(window::Event::FileHovered(_)) => Some(Msg::DragHover(true)),
-        iced::Event::Window(window::Event::FileDropped(path)) => Some(Msg::FileDropped(path)),
-        iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Msg::DragHover(false)),
-        _ => None,
+    let subscriptions = vec![
+        event::listen().filter_map(|event| match event {
+            iced::Event::Window(window::Event::FileHovered(_)) => Some(Msg::DragHover(true)),
+            iced::Event::Window(window::Event::FileDropped(path)) => Some(Msg::FileDropped(path)),
+            iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Msg::DragHover(false)),
+            // Minimizing typically unfocuses the window; we then query the
+            // minimized flag and hide to the tray so the dock entry disappears.
+            iced::Event::Window(window::Event::Focused) => Some(Msg::WindowFocused),
+            iced::Event::Window(window::Event::Unfocused) => Some(Msg::CheckMinimized),
+            _ => None,
+        }),
+        window::close_requests().map(Msg::CloseRequested),
+        window::close_events().map(Msg::WindowClosed),
+        Subscription::run(shell_event_stream),
+    ];
+    Subscription::batch(subscriptions)
+}
+
+fn shell_event_stream() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(32, async |mut output| {
+        let (tx, mut async_rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            loop {
+                while let Some(event) = events::pop() {
+                    if tx.unbounded_send(event).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        });
+        use iced::futures::{SinkExt, StreamExt};
+        while let Some(event) = async_rx.next().await {
+            let msg = match event {
+                ShellEvent::Show => Msg::ShowWindow,
+                ShellEvent::ResizeCopied => Msg::ResizeCopied,
+                ShellEvent::SettingsChanged => Msg::ReloadSettings,
+                ShellEvent::Quit => Msg::Quit,
+            };
+            if output.send(msg).await.is_err() {
+                break;
+            }
+        }
     })
 }
 
-fn view(app: &App) -> Element<'_, Msg> {
+fn view(app: &App, _window: window::Id) -> Element<'_, Msg> {
     let mut content = column![].spacing(12);
 
     if let Some(error) = &app.ffmpeg_error {
@@ -460,7 +702,6 @@ fn view(app: &App) -> Element<'_, Msg> {
         text("wasmffmpeg").size(24),
         space().width(Length::Fill),
         button("Add files").on_press(Msg::AddFiles),
-        button("Output folder…").on_press(Msg::PickOutputDir),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -486,12 +727,18 @@ fn view(app: &App) -> Element<'_, Msg> {
         space().width(Length::Fill),
         text(format!(
             "Output: {}",
-            app.out_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "same folder as each input".into())
+            settings::Settings {
+                out_dir: app.out_dir.clone(),
+                image_format: app.image_format,
+                video_format: app.video_format,
+                preset: app.preset,
+                allow_upscale: app.allow_upscale,
+            }
+            .output_label()
         ))
         .size(13),
+        button("Output folder…").on_press(Msg::PickOutputDir),
+        button("Same folder").on_press(Msg::ClearOutputDir),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -675,6 +922,10 @@ mod tests {
             cancel_flags: HashMap::new(),
             running: None,
             drag_hover: false,
+            window_id: None,
+            tray_active: false,
+            hide_when_tray_ready: false,
+            window_ready: false,
         }
     }
 
@@ -694,6 +945,34 @@ mod tests {
     #[test]
     fn out_dir_defaults_to_input_folder() {
         let app = app();
+        assert_eq!(
+            app.out_dir_for(&row("/media/clip.mp4")),
+            Some(PathBuf::from("/media"))
+        );
+    }
+
+    #[test]
+    fn reload_settings_syncs_gui_defaults() {
+        let mut app = app();
+        app.apply_settings(Settings {
+            out_dir: Some(PathBuf::from("/tray/out")),
+            image_format: ImageFormat::Png,
+            video_format: VideoFormat::WebMVp9,
+            preset: Preset::Hd,
+            allow_upscale: true,
+        });
+        assert_eq!(app.out_dir, Some(PathBuf::from("/tray/out")));
+        assert_eq!(app.image_format, ImageFormat::Png);
+        assert_eq!(app.video_format, VideoFormat::WebMVp9);
+        assert_eq!(app.preset, Preset::Hd);
+        assert!(app.allow_upscale);
+    }
+
+    #[test]
+    fn clear_output_dir_resets_to_source_folder() {
+        let mut app = app();
+        app.out_dir = Some(PathBuf::from("/chosen"));
+        app.out_dir = None;
         assert_eq!(
             app.out_dir_for(&row("/media/clip.mp4")),
             Some(PathBuf::from("/media"))

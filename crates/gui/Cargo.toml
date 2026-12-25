@@ -12,13 +12,24 @@ sipper = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # xdg-portal dialogs on Linux; the built-in native backends elsewhere.
+# ksni talks StatusNotifierItem over D-Bus, which is what COSMIC/Wayland trays use.
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+ksni = { version = "0.3.9", features = ["blocking"] }
+wl-clipboard-rs = "0.9"
+x11-clipboard = "0.9"
+x11rb = "0.13"
+notify-rust = "4"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+notify-rust = "4"
 
 [dev-dependencies]
 tempfile = "3"
