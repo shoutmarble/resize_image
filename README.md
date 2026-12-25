@@ -28,7 +28,23 @@ formats, size preset and the upscale flag persist between restarts.
 
 ```bash
 cargo run -p wasmffmpeg-gui
+# starts hidden in the system tray (default)
+cargo run -p wasmffmpeg-gui -- --show
+# opens the main window immediately
 ```
+
+By default the app stays running as a tray service:
+
+- Launching it keeps the process in the tray with no taskbar/dock window.
+- Click the tray icon, or choose **Show** in the tray menu, to open the window.
+- Closing or minimizing the window hides it back to the tray; conversions keep running.
+- Choose **Quit** in the tray menu to exit.
+- Launching a second copy focuses the existing instance instead of starting another.
+
+If the desktop has no system tray (no StatusNotifierItem watcher on Linux),
+the window opens normally and closing it exits.
+
+`--hidden` is the default. `--help` lists the flags.
 
 > **Linux / Wayland note:** winit (iced's windowing library) does not
 > implement file drag & drop on Wayland yet
@@ -38,6 +54,47 @@ cargo run -p wasmffmpeg-gui
 > backend automatically so dropping files works. Set
 > `WASMFFMPEG_NATIVE_WAYLAND=1` to run on native Wayland instead (the
 > "Add files" dialog works everywhere).
+>
+> The tray icon uses the freedesktop StatusNotifierItem protocol over
+> D-Bus (`ksni`), which is what Pop!_OS COSMIC and other Wayland panels
+> implement. No GTK/AppIndicator or X11 embed tray is required.
+
+### Autostart (optional)
+
+Desktop autostart (starts hidden in the tray):
+
+```ini
+# ~/.config/autostart/wasmffmpeg.desktop
+[Desktop Entry]
+Type=Application
+Name=wasmffmpeg
+Comment=Media converter
+Exec=wasmffmpeg-gui --hidden
+Icon=wasmffmpeg
+Terminal=false
+Categories=AudioVideo;
+```
+
+systemd user service (optional):
+
+```ini
+# ~/.config/systemd/user/wasmffmpeg.service
+[Unit]
+Description=wasmffmpeg media converter
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/wasmffmpeg-gui --hidden
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```bash
+systemctl --user enable --now wasmffmpeg.service
+```
 
 ## Build a release binary
 
