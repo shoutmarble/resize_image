@@ -4702,11 +4702,13 @@ dependencies = [
  "serde_json",
  "sipper",
  "tempfile",
+ "tokio",
  "tray-icon",
  "wasmffmpeg-core",
  "wl-clipboard-rs",
  "x11-clipboard",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

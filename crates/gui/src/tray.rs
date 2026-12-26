@@ -139,10 +139,54 @@ mod platform {
     use ksni::menu::StandardItem;
     use ksni::{Icon, MenuItem, ToolTip};
     use std::sync::Mutex;
+    use std::sync::mpsc::{self, Sender};
+    use std::thread;
 
     static HANDLE: Mutex<Option<Handle<LinuxTray>>> = Mutex::new(None);
+    static REFRESH_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
     struct LinuxTray;
+
+    fn lock_handle() -> std::sync::MutexGuard<'static, Option<Handle<LinuxTray>>> {
+        HANDLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_refresh_tx() -> std::sync::MutexGuard<'static, Option<Sender<()>>> {
+        REFRESH_TX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs a blocking ksni call on a thread that is not driving Tokio.
+    ///
+    /// `ksni::blocking` uses `Runtime::block_on`. Calling it from a tray
+    /// callback or from any other Tokio worker panics with
+    /// "Cannot start a runtime from within a runtime" and then poisons
+    /// ksni's menu mutex, which permanently freezes the tray.
+    fn on_ksni_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        thread::Builder::new()
+            .name("wasmffmpeg-ksni".into())
+            .spawn(work)
+            .expect("ksni helper thread should start")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    fn spawn_refresh_worker(handle: Handle<LinuxTray>) {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("wasmffmpeg-tray-refresh".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    while rx.try_recv().is_ok() {}
+                    let _ = handle.update(|_| {});
+                }
+            })
+            .expect("tray refresh worker should start");
+        *lock_refresh_tx() = Some(tx);
+    }
 
     impl ksni::Tray for LinuxTray {
         fn id(&self) -> String {
@@ -194,36 +238,37 @@ mod platform {
     }
 
     pub fn start_platform() -> Result<(), String> {
-        let mut slot = HANDLE
-            .lock()
-            .map_err(|_| "tray handle lock poisoned".to_string())?;
+        let mut slot = lock_handle();
         if slot.is_some() {
             return Ok(());
         }
-        let handle = LinuxTray
-            .spawn()
-            .map_err(|e| format!("could not create StatusNotifierItem tray: {e}"))?;
+        let handle = on_ksni_thread(|| {
+            LinuxTray
+                .spawn()
+                .map_err(|e| format!("could not create StatusNotifierItem tray: {e}"))
+        })?;
+        spawn_refresh_worker(handle.clone());
         *slot = Some(handle);
         Ok(())
     }
 
     pub fn stop_platform() {
-        if let Ok(mut slot) = HANDLE.lock()
-            && let Some(handle) = slot.take()
-        {
+        *lock_refresh_tx() = None;
+        if let Some(handle) = lock_handle().take() {
             handle.shutdown();
         }
     }
 
     pub fn is_running_platform() -> bool {
-        HANDLE.lock().map(|slot| slot.is_some()).unwrap_or(false)
+        lock_handle().is_some()
     }
 
     pub fn refresh_platform() {
-        if let Ok(slot) = HANDLE.lock()
-            && let Some(handle) = slot.as_ref()
-        {
-            let _ = handle.update(|_| {});
+        // Never call Handle::update on the current thread: menu callbacks run
+        // on ksni's Tokio runtime, and waiting here would also deadlock
+        // because update needs the tray lock held by the callback.
+        if let Some(tx) = lock_refresh_tx().as_ref() {
+            let _ = tx.send(());
         }
     }
 
@@ -618,6 +663,18 @@ mod tests {
         if let Ok(mut slot) = event_slot().lock() {
             *slot = None;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_from_tokio_runtime_does_not_panic_when_tray_is_stopped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            refresh();
+        });
     }
 
     #[test]
